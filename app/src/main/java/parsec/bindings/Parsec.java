@@ -1,9 +1,18 @@
 package parsec.bindings;
 
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
+import android.os.Build;
+import android.util.Log;
+
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 
 public class Parsec {
     static {
+        System.loadLibrary("parsec-codec-compat");
         System.loadLibrary("parsec-bindings");
     }
 
@@ -14,6 +23,38 @@ public class Parsec {
     public int MOUSE_L = 1;
     public int MOUSE_MIDDLE = 2;
     public int MOUSE_R = 3;
+
+    private static boolean softwareDecoderNamesLoaded;
+
+    /** The native SDK chooses codecs asynchronously, so publish the device's list before connecting. */
+    public static synchronized void loadSoftwareDecoderNames() {
+        if (softwareDecoderNamesLoaded) return;
+        List<String> avc = new ArrayList<>();
+        List<String> hevc = new ArrayList<>();
+        try {
+            for (MediaCodecInfo codec : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+                if (codec.isEncoder() || !isSoftwareDecoder(codec)) continue;
+                for (String type : codec.getSupportedTypes()) {
+                    if ("video/avc".equalsIgnoreCase(type)) avc.add(codec.getName());
+                    if ("video/hevc".equalsIgnoreCase(type)) hevc.add(codec.getName());
+                }
+            }
+        } catch (RuntimeException error) {
+            Log.w("ParsecCodec", "Could not enumerate Android decoders", error);
+        }
+        setSoftwareDecoderNames(avc.toArray(new String[0]), hevc.toArray(new String[0]));
+        softwareDecoderNamesLoaded = true;
+    }
+
+    private static boolean isSoftwareDecoder(MediaCodecInfo codec) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return !codec.isAlias() && codec.isSoftwareOnly();
+        }
+        String name = codec.getName().toLowerCase(Locale.ROOT);
+        return name.startsWith("omx.google.") || name.startsWith("c2.android.");
+    }
+
+    private static native void setSoftwareDecoderNames(String[] avc, String[] hevc);
 
     private long parsec; // Parsec *
     private long state; // struct client_state *
@@ -68,7 +109,7 @@ public class Parsec {
     public synchronized native byte[] clientPollUserData(int id);
     private synchronized native int clientSendUserDataBytes(int id, byte[] utf8);
 
-    public static final int CLIPBOARD_MSG_ID = 1;
+    public static final int CLIPBOARD_MSG_ID = 7;
 
     public synchronized int clientSendUserData(int id, String text) {
         if (text == null || text.indexOf('\0') >= 0) return -1;

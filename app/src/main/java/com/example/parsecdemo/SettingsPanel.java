@@ -102,6 +102,12 @@ public final class SettingsPanel {
         addDivider(a, interact);
         interact.addView(rowSlider(a, "Mouse Sensitivity", s.mouseSensitivity(), 0.1f, 4f, 0.1f, s::mouseSensitivity));
         addDivider(a, interact);
+        interact.addView(rowSlider(a, "Look Stick Sensitivity", s.lookSensitivity(), 0.1f, 4f, 0.1f, s::lookSensitivity));
+        addDivider(a, interact);
+        interact.addView(rowSlider(a, "Look Stick Vertical Ratio", s.lookVerticalRatio(), 0.1f, 1f, 0.1f, s::lookVerticalRatio));
+        interact.addView(rowNote(a, "PC controls: vertical look speed as a share of the horizontal. "
+                + "Below 1 keeps up-down turning slower than left-right."));
+        addDivider(a, interact);
         interact.addView(rowToggle(a, "Lift-off Protection", s.liftOffProtection(), s::liftOffProtection));
         interact.addView(rowNote(a, "Touchpad: stabilizes small movements after a pause. "
                 + "Tiny adjustments may wait up to 40 ms; turn off for immediate response."));
@@ -113,6 +119,8 @@ public final class SettingsPanel {
         interact.addView(rowToggle(a, "Pinch to Zoom", s.zoomEnabled(), s::zoomEnabled));
         addDivider(a, interact);
         interact.addView(rowToggle(a, "Option Key as Command", s.optionAsCommand(), s::optionAsCommand));
+        addDivider(a, interact);
+        interact.addView(rowToggle(a, "Russian punctuation on PC keyboard", s.russianHostKeyboard(), s::russianHostKeyboard));
         list.addView(interact);
 
         // Graphics

@@ -8,6 +8,7 @@
 #include <android/log.h>
 #include "parsec.h"
 #include "aaudio.h"
+#include "codec_compat.h"
 
 #define MAX_USER_DATA (1024 * 1024)
 #define MAX_CURSOR_PIXELS (1024 * 1024)
@@ -134,6 +135,7 @@ Java_parsec_bindings_Parsec_clientConnect(JNIEnv *env, jobject instance, jstring
     cfg.refreshRate = refreshRate;
     // The bundled SDK's raw RGBA conversion returns blank images on current hosts.
     cfg.pngCursor = true;
+    parsec_codec_prefer_software(cfg.decoderSoftware != 0);
     ParsecStatus rc = ParsecClientConnect(s->parsec, &cfg, (char *) session, (char *) peer);
     (*env)->ReleaseStringUTFChars(env, sessionID, session);
     (*env)->ReleaseStringUTFChars(env, peerID, peer);

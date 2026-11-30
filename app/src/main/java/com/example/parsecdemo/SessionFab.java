@@ -3,6 +3,7 @@ package com.example.parsecdemo;
 import android.app.Activity;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -13,6 +14,8 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+
+import androidx.annotation.DrawableRes;
 
 import com.google.android.material.card.MaterialCardView;
 
@@ -31,14 +34,16 @@ public final class SessionFab {
 
     public static final class Item {
         public final String label;
+        @DrawableRes public final int icon;
         public final MenuItemAction action;
         public final boolean highlight;
-        public Item(String label, boolean highlight, MenuItemAction action) {
+        public Item(String label, @DrawableRes int icon, boolean highlight, MenuItemAction action) {
             this.label = label;
+            this.icon = icon;
             this.highlight = highlight;
             this.action = action;
         }
-        public Item(String label, MenuItemAction action) { this(label, false, action); }
+        public Item(String label, @DrawableRes int icon, MenuItemAction action) { this(label, icon, false, action); }
     }
 
     private final Activity activity;
@@ -232,9 +237,17 @@ public final class SessionFab {
             t.setTextColor(color);
             t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
             t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            int ip = dp(12);
-            int iph = dp(20);
-            t.setPadding(iph, ip, iph, ip);
+            t.setGravity(Gravity.CENTER_VERTICAL);
+            t.setMinHeight(dp(48));
+            t.setPaddingRelative(dp(14), dp(8), dp(16), dp(8));
+            Drawable icon = activity.getDrawable(it.icon);
+            if (icon != null) {
+                icon = icon.mutate();
+                icon.setTint(color);
+                icon.setBounds(0, 0, dp(22), dp(22));
+                t.setCompoundDrawablesRelative(icon, null, null, null);
+                t.setCompoundDrawablePadding(dp(12));
+            }
             t.setClickable(true);
             t.setFocusable(true);
             t.setOnClickListener(v -> {
@@ -258,7 +271,7 @@ public final class SessionFab {
         android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
         scroll.addView(list);
         menuContainer.addView(scroll, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, Math.min(dp(items.size() * 48),
+                ViewGroup.LayoutParams.WRAP_CONTENT, Math.min(dp(items.size() * 48 + 12),
                 Math.max(dp(96), root.getHeight() - dp(32)))));
         menu = menuContainer;
         root.addView(menu, new FrameLayout.LayoutParams(
