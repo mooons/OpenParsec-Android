@@ -203,47 +203,31 @@ public class ParsecActivity extends Activity {
         parsec = new Parsec();
         parsec.setLogCallback();
         parsec.init();
-        int e = connectWithConfig(parsec, sessionId, peerId);
-        // If the first attempt fails (very common when reconnecting to a host
-        // we just disconnected from — Parsec's relay holds the stale session
-        // warm on the host for ~1-2s), schedule up to 3 deferred retries with
-        // 1500ms spacing. Retries happen off the main thread to avoid ANR.
-        if (e != parsec.PARSEC_OK) {
-            scheduleConnectRetry(1);
-            return;
-        }
-        if (e == parsec.PARSEC_OK) {
-            statusView.setVisibility(View.GONE);
-            surface = new ClientGLSurface(getApplicationContext());
-            surface.setParsec(parsec);
-            applySettingsToSurface();
-            surface.setTrackpadListener(this::updateCursor);
-            root.addView(surface, 0, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            surface.renderInit();
-            if (settings.startMuted()) parsec.clientSetMuted(true);
-            buildMouseButtonRow();
-            buildKeyboardCapture();
-            buildKeyboardButton();
-            buildImeAccessoryBar();
-            if (DEBUG_GRID) {
-                root.post(() -> {
-                    debugGrid = DebugGrid.install(this, root, DEBUG_TILE_PX, DEBUG_GAP_PX);
-                });
-            } else if (STEALTH_GRID) {
-                root.post(() -> {
-                    // 4 invisible corner anchors keep the SurfaceView routed
-                    // through the window compositor so overlay views render on top.
-                    debugGrid = DebugGrid.installCornerAnchors(this, root);
-                });
-            }
-            startHealthWatchdog();
-            startIoPump();
-            requestHostConfig();
-        } else {
-            statusView.setText("clientConnect failed (code " + e + ")");
-            Toast.makeText(this, "Connect failed: " + e, Toast.LENGTH_LONG).show();
-        }
+        // clientConnect blocks for as long as the SDK negotiates the path, which
+        // on a slow network is long enough for Android to report the app as not
+        // responding. Connect on a worker, as the retries do, and build the
+        // session UI on the main thread once it answers.
+        statusView.setText("Connecting…");
+        final Parsec first = parsec;
+        new Thread(() -> {
+            final int e = connectWithConfig(first, sessionId, peerId);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || parsec != first) return;
+                // If the first attempt fails (very common when reconnecting to a
+                // host we just disconnected from — Parsec's relay holds the stale
+                // session warm on the host for ~1-2s), schedule up to 3 deferred
+                // retries with 1500ms spacing.
+                if (e != first.PARSEC_OK) {
+                    scheduleConnectRetry(1);
+                    return;
+                }
+                setupAfterConnect();
+                if (settings.startMuted()) first.clientSetMuted(true);
+                if (DEBUG_GRID) {
+                    root.post(() -> debugGrid = DebugGrid.install(this, root, DEBUG_TILE_PX, DEBUG_GAP_PX));
+                }
+            });
+        }, "ParsecConnect").start();
     }
 
     private void buildSessionFab() {
