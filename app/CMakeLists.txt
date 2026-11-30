@@ -40,10 +40,15 @@ set(CC_FILES
 
 add_library( parsec-bindings SHARED ${CC_FILES} )
 
+# Make the compatibility entry point visible when the Parsec SDK resolves
+# its MediaCodec imports. Load it first in Parsec.java.
+add_library(parsec-codec-compat SHARED ${CPP_ROOT}/codec_compat.c)
+target_link_libraries(parsec-codec-compat PRIVATE dl log "-Wl,-z,global")
+
 target_include_directories(parsec-bindings PRIVATE
 	"${CPP_ROOT}/")
 
 # LINK (Seperated by library origin)
 target_link_libraries(
-	parsec-bindings libMain
+	parsec-bindings parsec-codec-compat libMain
 	GLESv2 z jnigraphics mediandk aaudio OpenMAXAL log android)

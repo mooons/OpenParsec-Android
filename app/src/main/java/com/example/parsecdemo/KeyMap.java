@@ -110,6 +110,31 @@ final class KeyMap {
      *  Shifted US-layout punctuation maps to the base key — {@link #needsShift}
      *  reports true for the same chars so the activity-level send path wraps
      *  the keypress in a shift hold automatically. */
+    static int fromPhoneChar(char ch, boolean russianLayout) {
+        String russianLetters = "ёйцукенгшщзхъфывапролджэячсмитьбю";
+        String physicalKeys = "`qwertyuiop[]asdfghjkl;'zxcvbnm,.";
+        int index = russianLetters.indexOf(Character.toLowerCase(ch));
+        if (index >= 0) return fromChar(physicalKeys.charAt(index));
+        if (russianLayout) {
+            switch (ch) {
+                case '.': case ',': return KEY_SLASH;
+                case '"': return KEY_1 + 1;
+                case '№': return KEY_1 + 2;
+                case ';': return KEY_1 + 3;
+                case ':': return KEY_1 + 5;
+                case '?': return KEY_1 + 6;
+            }
+        }
+        return fromChar(ch);
+    }
+
+    static boolean phoneCharNeedsShift(char ch, boolean russianLayout) {
+        if (ch >= 'А' && ch <= 'Я' || ch == 'Ё') return true;
+        if (russianLayout && ch == '.') return false;
+        if (russianLayout && ",\"№;:?".indexOf(ch) >= 0) return true;
+        return needsShift(ch);
+    }
+
     static int fromChar(char ch) {
         if (ch >= 'a' && ch <= 'z') return KEY_A + (ch - 'a');
         if (ch >= 'A' && ch <= 'Z') return KEY_A + (ch - 'A');

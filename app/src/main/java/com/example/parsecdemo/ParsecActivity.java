@@ -31,6 +31,7 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -38,6 +39,7 @@ import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.nio.charset.StandardCharsets;
 
 import parsec.bindings.Parsec;
 
@@ -92,6 +94,9 @@ public class ParsecActivity extends Activity {
 
     /** Virtual on-screen gamepad overlay; null when hidden. */
     private VirtualGamepad virtualGamepad;
+    private PcGameControls pcGameControls;
+    private HorizontalScrollView pcLayoutToolbar;
+    private String pcEditorPreset;
     /** Stable id used for the on-screen pad's button/axis messages. */
     private static final int VIRTUAL_GAMEPAD_ID = 1;
 
@@ -203,54 +208,39 @@ public class ParsecActivity extends Activity {
         parsec = new Parsec();
         parsec.setLogCallback();
         parsec.init();
-        int e = connectWithConfig(parsec, sessionId, peerId);
-        // If the first attempt fails (very common when reconnecting to a host
-        // we just disconnected from — Parsec's relay holds the stale session
-        // warm on the host for ~1-2s), schedule up to 3 deferred retries with
-        // 1500ms spacing. Retries happen off the main thread to avoid ANR.
-        if (e != parsec.PARSEC_OK) {
-            scheduleConnectRetry(1);
-            return;
-        }
-        if (e == parsec.PARSEC_OK) {
-            statusView.setVisibility(View.GONE);
-            surface = new ClientGLSurface(getApplicationContext());
-            surface.setParsec(parsec);
-            applySettingsToSurface();
-            surface.setTrackpadListener(this::updateCursor);
-            root.addView(surface, 0, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            surface.renderInit();
-            if (settings.startMuted()) parsec.clientSetMuted(true);
-            buildMouseButtonRow();
-            buildKeyboardCapture();
-            buildKeyboardButton();
-            buildImeAccessoryBar();
-            if (DEBUG_GRID) {
-                root.post(() -> {
-                    debugGrid = DebugGrid.install(this, root, DEBUG_TILE_PX, DEBUG_GAP_PX);
-                });
-            } else if (STEALTH_GRID) {
-                root.post(() -> {
-                    // 4 invisible corner anchors keep the SurfaceView routed
-                    // through the window compositor so overlay views render on top.
-                    debugGrid = DebugGrid.installCornerAnchors(this, root);
-                });
-            }
-            startHealthWatchdog();
-            startIoPump();
-            requestHostConfig();
-        } else {
-            statusView.setText("clientConnect failed (code " + e + ")");
-            Toast.makeText(this, "Connect failed: " + e, Toast.LENGTH_LONG).show();
-        }
+        // clientConnect blocks for as long as the SDK negotiates the path, which
+        // on a slow network is long enough for Android to report the app as not
+        // responding. Connect on a worker, as the retries do, and build the
+        // session UI on the main thread once it answers.
+        statusView.setText("Connecting…");
+        final Parsec first = parsec;
+        new Thread(() -> {
+            final int e = connectWithConfig(first, sessionId, peerId);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || parsec != first) return;
+                // If the first attempt fails (very common when reconnecting to a
+                // host we just disconnected from — Parsec's relay holds the stale
+                // session warm on the host for ~1-2s), schedule up to 3 deferred
+                // retries with 1500ms spacing.
+                if (e != first.PARSEC_OK) {
+                    scheduleConnectRetry(1);
+                    return;
+                }
+                setupAfterConnect();
+                if (settings.startMuted()) first.clientSetMuted(true);
+                if (DEBUG_GRID) {
+                    root.post(() -> debugGrid = DebugGrid.install(this, root, DEBUG_TILE_PX, DEBUG_GAP_PX));
+                }
+            });
+        }, "ParsecConnect").start();
     }
 
     private void buildSessionFab() {
         List<SessionFab.Item> items = new ArrayList<>();
-        items.add(new SessionFab.Item("Settings", () -> openSettings()));
+        items.add(new SessionFab.Item("Settings", R.drawable.ic_settings, this::openSettings));
         items.add(new SessionFab.Item(
                 settings.showStats() ? "Hide performance stats" : "Show performance stats",
+                R.drawable.ic_stream_stats,
                 () -> {
                     settings.showStats(!settings.showStats());
                     syncStatsHud();
@@ -259,6 +249,7 @@ public class ParsecActivity extends Activity {
         // Label reflects the CURRENT mode; tapping toggles to the other mode.
         items.add(new SessionFab.Item(
                 settings.isTouchpadMode() ? "Mouse: Touchpad" : "Mouse: Direct",
+                R.drawable.ic_mouse,
                 () -> {
                     String next = settings.isTouchpadMode()
                             ? Settings.CURSOR_DIRECT : Settings.CURSOR_TOUCHPAD;
@@ -268,9 +259,27 @@ public class ParsecActivity extends Activity {
                     rebuildSessionFab();
                 }));
         // Ctrl+Alt+Del — buried in the menu so it isn't fired by accident
-        items.add(new SessionFab.Item("Ctrl+Alt+Del", this::sendCtrlAltDel));
+        items.add(new SessionFab.Item("Ctrl+Alt+Del", R.drawable.ic_stream_secure_keys, this::sendCtrlAltDel));
+        items.add(new SessionFab.Item(
+                pcGameControls != null ? "Hide PC controls" : "Show PC controls",
+                R.drawable.ic_stream_wasd,
+                this::togglePcGameControls));
+        if (pcGameControls != null) {
+            items.add(new SessionFab.Item(settings.pcHybridMouse() ? "PC mouse: Trackpad" : "PC mouse: Buttons",
+                    R.drawable.ic_stream_touchpad,
+                    () -> {
+                        boolean hybrid = !settings.pcHybridMouse();
+                        settings.pcHybridMouse(hybrid);
+                        pcGameControls.setHybrid(hybrid);
+                        rebuildSessionFab();
+                    }));
+            items.add(new SessionFab.Item("Mouse gestures", R.drawable.ic_stream_gestures_help, this::showPcMouseHelp));
+            items.add(new SessionFab.Item("PC presets", R.drawable.ic_stream_presets, this::choosePcPreset));
+            items.add(new SessionFab.Item("Edit PC layout", R.drawable.ic_stream_layout, this::editPcLayout));
+        }
         items.add(new SessionFab.Item(
                 virtualGamepad != null ? "Hide gamepad" : "Show gamepad",
+                R.drawable.ic_stream_gamepad,
                 this::toggleVirtualGamepad));
         // Zoom is opt-in. When the toggle is OFF, pinch falls through to the
         // regular touch handler so the host receives a normal trackpad-style
@@ -278,33 +287,33 @@ public class ParsecActivity extends Activity {
         // the host stream.
         items.add(new SessionFab.Item(
                 surface != null && surface.isZoomEnabled() ? "Zoom: On" : "Zoom: Off",
+                R.drawable.ic_stream_zoom,
                 () -> {
                     if (surface == null) return;
                     surface.setZoomEnabled(!surface.isZoomEnabled());
                     rebuildSessionFab();
                 }));
         if (hostVideoDisplays != null && hostVideoDisplays.displayCount() > 1)
-            items.add(new SessionFab.Item("Switch display", this::showDisplayPicker));
+            items.add(new SessionFab.Item("Switch display", R.drawable.ic_monitor, this::showDisplayPicker));
 
         // Push the phone's clipboard to the host (best-effort: depends on the
         // host honoring the user-data clipboard id).
-        items.add(new SessionFab.Item("Paste to host", this::sendClipboardToHost));
-        items.add(new SessionFab.Item("Reconnect", this::reconnectSession));
-        items.add(new SessionFab.Item("Disconnect", true, this::finish));
+        items.add(new SessionFab.Item("Send clipboard to host", R.drawable.ic_stream_clipboard, this::sendClipboardToHost));
+        items.add(new SessionFab.Item("Type text…", R.drawable.ic_stream_text, this::showTextEntry));
+        items.add(new SessionFab.Item("Show keyboard", R.drawable.ic_keyboard, this::toggleKeyboard));
+        items.add(new SessionFab.Item("Reconnect", R.drawable.ic_refresh, this::reconnectSession));
+        items.add(new SessionFab.Item("Disconnect", R.drawable.ic_logout, true, this::finish));
 
         if (fab == null) fab = new SessionFab(this, root, items);
         else fab.setItems(items);
-        fab.setVisible(!settings.noOverlay());
+        fab.setVisible(!settings.noOverlay() && pcLayoutToolbar == null);
     }
 
     private void buildMouseButtonRow() {
         if (mouseButtonRow != null) return;
         mouseButtonRow = new MouseButtonRow(this, new MouseButtonRow.ButtonListener() {
             @Override public void onButton(int parsecButton, boolean pressed) {
-                if (surface == null) return;
-                surface.sendButtonExternal(parsecButton, pressed);
-                heldButtonCount = Math.max(0, heldButtonCount + (pressed ? 1 : -1));
-                surface.setExternalButtonHeld(heldButtonCount > 0);
+                sendOverlayMouseButton(parsecButton, pressed);
             }
             @Override public void onScrollDelta(int ticksX, int ticksY) {
                 if (surface == null) return;
@@ -337,7 +346,7 @@ public class ParsecActivity extends Activity {
     private void updateMouseButtonRow() {
         if (mouseButtonRow == null) return;
         // Show only in touchpad mode; in direct mode the user taps the screen directly.
-        mouseButtonRow.setVisibility(settings.isTouchpadMode() && !settings.noOverlay()
+        mouseButtonRow.setVisibility(pcGameControls == null && settings.isTouchpadMode() && !settings.noOverlay()
                 ? View.VISIBLE : View.GONE);
     }
 
@@ -370,18 +379,18 @@ public class ParsecActivity extends Activity {
         keyboardCapture.setSelection(1);
 
         keyboardCapture.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            private boolean replacesSentinel;
+
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+                replacesSentinel = count == 1 && s.charAt(start) == CAPTURE_SENTINEL.charAt(0);
+            }
+
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
                 if (ignoreCaptureChange) return;
-                // Inserted characters
-                if (count > before) {
-                    for (int i = start + before; i < start + count; i++) {
-                        sendCharToHost(s.charAt(i));
-                    }
-                } else if (count < before) {
-                    int dels = before - count;
-                    for (int i = 0; i < dels; i++) sendKeyToHost(KeyMap.KEY_BACKSPACE, false);
+                if (!replacesSentinel || count == 0) {
+                    for (int i = 0; i < before; i++) sendKeyToHost(KeyMap.KEY_BACKSPACE, false);
                 }
+                for (int i = start; i < start + count; i++) sendCharToHost(s.charAt(i));
             }
             @Override public void afterTextChanged(Editable s) {
                 if (ignoreCaptureChange) return;
@@ -461,9 +470,10 @@ public class ParsecActivity extends Activity {
             // Sentinel char — used to detect backspaces; don't forward to host.
             return;
         }
-        int pk = KeyMap.fromChar(ch);
+        boolean russianLayout = settings.russianHostKeyboard();
+        int pk = KeyMap.fromPhoneChar(ch, russianLayout);
         if (pk == 0) return;
-        sendWithAccessoryModifiers(pk, KeyMap.needsShift(ch));
+        sendWithAccessoryModifiers(pk, KeyMap.phoneCharNeedsShift(ch, russianLayout));
     }
 
     private void sendKeyToHost(int parsecKey, boolean withShift) {
@@ -713,13 +723,8 @@ public class ParsecActivity extends Activity {
         statsView.setText(sb.toString());
     }
 
-    /** Sidecar watchdog that fires every {@link #FREEZE_CHECK_INTERVAL_MS}
-     *  ms and looks at the SDK's reported decode + network latency. If
-     *  neither value changes for {@link #FREEZE_TICKS_TO_RECONNECT}
-     *  consecutive samples the client is treated as frozen and we force a
-     *  reconnect. Complements the existing networkFailure watchdog —
-     *  catches "transport is alive but no fresh frames" hangs that the
-     *  hard-failure flag doesn't trip on. */
+    /** With constant FPS, both unchanged metrics and a missing frame can indicate a stall.
+     *  Adaptive streams can legitimately stop sending frames when the desktop is idle. */
     private long lastFreezeSignal = 0L;
     private int freezeUnchangedSamples = 0;
     private static final long FREEZE_CHECK_INTERVAL_MS = 5000L;
@@ -737,13 +742,21 @@ public class ParsecActivity extends Activity {
         catch (Throwable t) { signal = 0L; }
         if (signal != 0L && signal == lastFreezeSignal) {
             freezeUnchangedSamples++;
-            if (freezeUnchangedSamples >= FREEZE_TICKS_TO_RECONNECT) {
+            boolean constantFps = hostVideoConfig != null && hostVideoConfig.constantFps();
+            if (freezeUnchangedSamples >= FREEZE_TICKS_TO_RECONNECT && constantFps
+                    && surface != null
+                    && surface.videoFrameAgeMs() >= FREEZE_TICKS_TO_RECONNECT * FREEZE_CHECK_INTERVAL_MS) {
                 Log.d("ParsecHealth", "freeze watchdog tripped — signal stuck at 0x"
                         + Long.toHexString(signal) + " for "
-                        + (FREEZE_TICKS_TO_RECONNECT * FREEZE_CHECK_INTERVAL_MS / 1000) + "s");
+                        + (FREEZE_TICKS_TO_RECONNECT * FREEZE_CHECK_INTERVAL_MS / 1000) + "s"
+                        + " " + surface.videoDiagnostics());
                 freezeUnchangedSamples = 0;
                 reconnectSession();
                 return; // reconnectSession will reschedule
+            }
+            if (freezeUnchangedSamples == FREEZE_TICKS_TO_RECONNECT && !constantFps) {
+                Log.d("ParsecHealth", "Unchanged metrics on adaptive or unconfirmed frame rate; keeping session"
+                        + (surface == null ? "" : " " + surface.videoDiagnostics()));
             }
         } else {
             freezeUnchangedSamples = 0;
@@ -772,11 +785,12 @@ public class ParsecActivity extends Activity {
         statusView.setText("Connecting… (retry " + attempt + ")");
         new android.os.Handler(getMainLooper()).postDelayed(() -> {
             if (isFinishing() || isDestroyed() || parsec == null) return;
+            Parsec retryClient = parsec;
             new Thread(() -> {
-                final int rc = connectWithConfig(parsec, connSessionId, connPeerId);
+                final int rc = connectWithConfig(retryClient, connSessionId, connPeerId);
                 runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    if (rc == parsec.PARSEC_OK) {
+                    if (isFinishing() || isDestroyed() || parsec != retryClient) return;
+                    if (rc == SessionStatus.OK) {
                         setupAfterConnect();
                     } else {
                         Log.d("ParsecConnect", "retry " + attempt
@@ -809,18 +823,21 @@ public class ParsecActivity extends Activity {
         }
         startHealthWatchdog();
         startIoPump();
+        requestHostConfig();
     }
 
     /** Tear down the current Parsec session and reconnect using the cached
      *  sessionId / peerId. Lets the user recover from "session died while
      *  backgrounded / network dropped" without going back to the host list. */
     private void reconnectSession() {
+        if (isFinishing() || isDestroyed()) return;
         if (connSessionId == null || connPeerId == null) {
             Toast.makeText(this, "No saved connection to reconnect.", Toast.LENGTH_SHORT).show();
             return;
         }
         if (isReconnecting) return;
         isReconnecting = true;
+        updatePcGameControlsVisibility();
         statusView.setText("Reconnecting…");
         statusView.setVisibility(View.VISIBLE);
 
@@ -833,20 +850,22 @@ public class ParsecActivity extends Activity {
         if (surface != null) surface.setParsec(null);
         final Parsec dying = parsec;
         parsec = null;
+        hostVideoConfig = null;
         heldButtonCount = 0;
         if (imeBar != null) imeBar.clearLatchedModifiers();
 
         new Thread(() -> {
-            if (dying != null) {
-                try { dying.clientDestroy(); } catch (Throwable ignored) {}
-                try { dying.destroy(); } catch (Throwable ignored) {}
-            }
+            if (dying != null) destroySession(dying);
             final Parsec p = new Parsec();
             p.setLogCallback();
             p.init();
             final int rc = connectWithConfig(p, connSessionId, connPeerId);
             runOnUiThread(() -> {
                 isReconnecting = false;
+                if (isFinishing() || isDestroyed()) {
+                    destroySessionAsync(p);
+                    return;
+                }
                 if (rc != 0) {
                     // Failed — bump backoff and schedule another attempt.
                     long next = Math.max(reconnectBackoffMs * 2,
@@ -854,8 +873,7 @@ public class ParsecActivity extends Activity {
                     reconnectBackoffMs = Math.min(next, RECONNECT_BACKOFF_MAX_MS);
                     statusView.setText("Reconnect failed (code " + rc + ") — retrying in "
                             + (reconnectBackoffMs / 1000) + "s");
-                    try { p.clientDestroy(); } catch (Throwable ignored) {}
-                    try { p.destroy(); } catch (Throwable ignored) {}
+                    destroySessionAsync(p);
                     if (healthHandler != null) {
                         healthHandler.removeCallbacks(healthCheck);
                         healthHandler.postDelayed(this::reconnectSession, reconnectBackoffMs);
@@ -879,31 +897,292 @@ public class ParsecActivity extends Activity {
                 }
                 surface.setParsec(parsec);
                 applySettingsToSurface();
+                updatePcGameControlsVisibility();
                 int w = root.getWidth();
                 int h = root.getHeight();
                 if (w > 0 && h > 0) parsec.clientSetDimensions(w, h);
                 statusView.setVisibility(View.GONE);
-                scheduleNextHealthCheck();
+                startHealthWatchdog();
                 startIoPump();
+                requestHostConfig();
             });
         }, "ParsecReconnect").start();
     }
 
-    /** Toggle the on-screen virtual gamepad overlay. Floats above the GL
-     *  surface in landscape and emits gamepad messages on the dedicated
-     *  virtual-pad id so it doesn't collide with a connected physical pad. */
+    private void togglePcGameControls() {
+        if (pcGameControls != null) {
+            hidePcGameControls();
+        } else if (surface != null && parsec != null) {
+            hideVirtualGamepad();
+            surface.cancelTouchGestures();
+            heldButtonCount = 0;
+            pcGameControls = new PcGameControls(this, new PcGameControls.Listener() {
+                @Override public void onKey(int key, boolean pressed) {
+                    sendKey(key, pressed);
+                }
+
+                @Override public void onMouseButton(int button, boolean pressed) {
+                    sendOverlayMouseButton(button, pressed);
+                }
+
+                @Override public void onMouseMove(float dx, float dy) {
+                    surface.moveCursorFromOverlay(dx, dy);
+                }
+
+                @Override public void onTrackpadTouch(MotionEvent event) {
+                    surface.onOverlayTrackpadTouch(event);
+                }
+
+                @Override public void onTrackpadCancel() {
+                    surface.cancelTouchGestures();
+                    heldButtonCount = 0;
+                }
+            }, PcControlLayout.read(settings.pcControlLayout(settings.activePcLayoutPreset())), settings.pcHybridMouse());
+            pcGameControls.setLookSensitivity(settings.lookSensitivity(), settings.lookVerticalRatio());
+            root.addView(pcGameControls, root.indexOfChild(surface) + 1, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            updatePcGameControlsVisibility();
+            updateMouseButtonRow();
+            updateKeyboardButton();
+            logVideoDiagnostics("PC controls shown");
+            PcGameControls shown = pcGameControls;
+            shown.postDelayed(() -> {
+                if (pcGameControls == shown && shown.isShown()) logVideoDiagnostics("PC controls after 3s");
+            }, 3000);
+        }
+        rebuildSessionFab();
+    }
+
+    private void sendOverlayMouseButton(int button, boolean pressed) {
+        if (surface == null) return;
+        surface.sendButtonExternal(button, pressed);
+        heldButtonCount = Math.max(0, heldButtonCount + (pressed ? 1 : -1));
+        surface.setExternalButtonHeld(heldButtonCount > 0);
+    }
+
+    private void showPcMouseHelp() {
+        String help = settings.pcHybridMouse()
+                ? "Swipe on a free area to move the pointer. Tap once for a left click.\n\n"
+                    + "To drag, tap once, then press again and slide without lifting.\n\n"
+                    + "Tap with two fingers or press and hold in one spot for a right click. "
+                    + "Swipe with two fingers to scroll."
+                : "Swipe on the right to move the pointer. Tap LMB or RMB to click.\n\n"
+                    + "To drag, press LMB and slide. You can also hold LMB while swiping with another finger.\n\n"
+                    + "Select PC mouse in the stream menu to switch to trackpad gestures.";
+        new android.app.AlertDialog.Builder(this).setTitle("Mouse gestures")
+                .setMessage(help).setPositiveButton(android.R.string.ok, null).show();
+    }
+
+    private void hidePcGameControls() {
+        if (pcGameControls == null) return;
+        closePcLayoutEditor(false);
+        logVideoDiagnostics("PC controls hidden");
+        pcGameControls.releaseAll();
+        root.removeView(pcGameControls);
+        pcGameControls = null;
+        updateMouseButtonRow();
+        updateKeyboardButton();
+    }
+
+    private void editPcLayout() {
+        if (pcGameControls == null || pcLayoutToolbar != null) return;
+        pcEditorPreset = settings.activePcLayoutPreset();
+        pcLayoutToolbar = new HorizontalScrollView(this);
+        pcLayoutToolbar.setFillViewport(true);
+        pcLayoutToolbar.setBackgroundColor(MaterialUi.color(this, com.google.android.material.R.attr.colorSurface));
+        LinearLayout actions = new LinearLayout(this);
+        addPcEditorAction(actions, "Save", () -> closePcLayoutEditor(true));
+        addPcEditorAction(actions, "Cancel", () -> closePcLayoutEditor(false));
+        addPcEditorAction(actions, "Add control", this::choosePcControl);
+        addPcEditorAction(actions, "Presets", this::showPcEditorPresets);
+        addPcEditorAction(actions, "Change key", () -> choosePcBinding(true));
+        addPcEditorAction(actions, "Remove", () -> {
+            if (pcGameControls.hasSelection()) pcGameControls.removeSelected();
+            else Toast.makeText(this, "Select a control first.", Toast.LENGTH_SHORT).show();
+        });
+        addPcEditorAction(actions, "Reset", () -> {
+            pcGameControls.replaceLayout(PcControlLayout.defaults());
+            pcGameControls.setEditing(true, dp(52));
+        });
+        pcLayoutToolbar.addView(actions);
+        root.addView(pcLayoutToolbar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52), Gravity.TOP));
+        pcGameControls.setEditing(true, dp(52));
+        rebuildSessionFab();
+        Toast.makeText(this, "Drag a control to move it. Tap to select it.", Toast.LENGTH_SHORT).show();
+    }
+
+    private void addPcEditorAction(LinearLayout actions, String label, Runnable action) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setAllCaps(false);
+        button.setOnClickListener(view -> action.run());
+        actions.addView(button, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private void choosePcControl() {
+        if (pcGameControls.controls().size() >= PcControlLayout.MAX_BUTTONS) {
+            Toast.makeText(this, "Layout is full.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        List<String> labels = new ArrayList<>();
+        List<String> slots = new ArrayList<>();
+        labels.add("Key or mouse button");
+        slots.add("");
+        if (!pcGameControls.hasControl(PcControlLayout.PAD)) {
+            labels.add("WASD cross");
+            slots.add(PcControlLayout.PAD);
+        }
+        if (!pcGameControls.hasControl(PcControlLayout.MOVE_STICK)) {
+            labels.add("Movement joystick (WASD)");
+            slots.add(PcControlLayout.MOVE_STICK);
+        }
+        if (!pcGameControls.hasControl(PcControlLayout.LOOK_STICK)) {
+            labels.add("Mouse look joystick");
+            slots.add(PcControlLayout.LOOK_STICK);
+        }
+        new android.app.AlertDialog.Builder(this).setTitle("Add control")
+                .setItems(labels.toArray(new String[0]), (dialog, index) -> {
+                    if (pcLayoutToolbar == null) return;
+                    String slot = slots.get(index);
+                    if (slot.isEmpty()) choosePcBinding(false);
+                    else pcGameControls.addControl(slot, null);
+                }).setNegativeButton("Cancel", null).show();
+    }
+
+    private void choosePcBinding(boolean replace) {
+        if (replace && !pcGameControls.canEditBinding()) {
+            Toast.makeText(this, "Select a key or mouse button first.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        List<PcControlLayout.Binding> bindings = PcControlLayout.BINDINGS;
+        String[] labels = bindings.stream().map(PcControlLayout.Binding::label).toArray(String[]::new);
+        new android.app.AlertDialog.Builder(this).setTitle(replace ? "Change key" : "Add button")
+                .setItems(labels, (dialog, index) -> {
+                    if (pcGameControls == null || !pcGameControls.editing()) return;
+                    if (replace) pcGameControls.bindSelected(bindings.get(index));
+                    else pcGameControls.addButton(bindings.get(index));
+                }).setNegativeButton("Cancel", null).show();
+    }
+
+    private void showPcEditorPresets() {
+        new android.app.AlertDialog.Builder(this).setTitle("PC presets")
+                .setItems(new String[]{"Load preset", "Save as new preset"}, (dialog, index) -> {
+                    if (index == 0) choosePcPreset();
+                    else namePcPreset();
+                }).setNegativeButton("Cancel", null).show();
+    }
+
+    private void choosePcPreset() {
+        List<String> presets = settings.pcLayoutPresets();
+        presets.add(0, "");
+        String[] labels = presets.toArray(new String[0]);
+        labels[0] = "Personal layout";
+        boolean editing = pcLayoutToolbar != null;
+        String current = editing ? pcEditorPreset : settings.activePcLayoutPreset();
+        new android.app.AlertDialog.Builder(this).setTitle("Load PC preset")
+                .setSingleChoiceItems(labels, presets.indexOf(current), (dialog, index) -> {
+                    dialog.dismiss();
+                    if (pcGameControls == null || editing != (pcLayoutToolbar != null)) return;
+                    String preset = presets.get(index);
+                    if (!editing) {
+                        settings.selectPcLayoutPreset(preset);
+                        pcGameControls.replaceLayout(PcControlLayout.read(settings.pcControlLayout(preset)));
+                    } else if (!preset.equals(current)) {
+                        String saved = PcControlLayout.write(PcControlLayout.read(settings.pcControlLayout(current)));
+                        if (saved.equals(PcControlLayout.write(pcGameControls.controls()))) loadPcEditorPreset(preset);
+                        else new android.app.AlertDialog.Builder(this).setTitle("Discard unsaved changes?")
+                                .setPositiveButton("Load preset", (confirm, which) -> loadPcEditorPreset(preset))
+                                .setNegativeButton("Cancel", null).show();
+                    }
+                }).setNegativeButton("Cancel", null).show();
+    }
+
+    private void loadPcEditorPreset(String preset) {
+        if (pcLayoutToolbar == null) return;
+        pcEditorPreset = preset;
+        pcGameControls.replaceLayout(PcControlLayout.read(settings.pcControlLayout(preset)));
+    }
+
+    private void namePcPreset() {
+        EditText name = new EditText(this);
+        name.setSingleLine(true);
+        name.setHint("Preset name");
+        FrameLayout field = new FrameLayout(this);
+        field.setPadding(dp(24), 0, dp(24), 0);
+        field.addView(name, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this).setTitle("Save as new preset")
+                .setView(field).setPositiveButton("Save", null).setNegativeButton("Cancel", null).create();
+        dialog.setOnShowListener(shown -> dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(button -> {
+                    if (pcLayoutToolbar == null) {
+                        dialog.dismiss();
+                        return;
+                    }
+                    String preset = name.getText().toString().trim();
+                    if (preset.isEmpty()) name.setError("Enter a preset name.");
+                    else if (preset.equalsIgnoreCase("Personal layout")
+                            || settings.pcLayoutPresets().stream().anyMatch(preset::equalsIgnoreCase)) {
+                        name.setError("This preset name already exists.");
+                    } else {
+                        pcEditorPreset = preset;
+                        dialog.dismiss();
+                        closePcLayoutEditor(true);
+                    }
+                }));
+        dialog.show();
+    }
+
+    private void closePcLayoutEditor(boolean save) {
+        if (pcLayoutToolbar == null) return;
+        if (save) settings.savePcControlLayout(pcEditorPreset, PcControlLayout.write(pcGameControls.controls()));
+        else pcGameControls.replaceLayout(PcControlLayout.read(settings.pcControlLayout(settings.activePcLayoutPreset())));
+        pcEditorPreset = null;
+        pcGameControls.setEditing(false, 0);
+        root.removeView(pcLayoutToolbar);
+        pcLayoutToolbar = null;
+        rebuildSessionFab();
+    }
+
+    @Override public void onBackPressed() {
+        if (pcLayoutToolbar != null) closePcLayoutEditor(false);
+        else super.onBackPressed();
+    }
+
+    private void logVideoDiagnostics(String event) {
+        if (surface != null) Log.d("ParsecVideo", event + " " + surface.videoDiagnostics());
+    }
+
+    private void updatePcGameControlsVisibility() {
+        if (pcGameControls == null) return;
+        boolean imeVisible = imeBar != null && imeBar.getVisibility() == View.VISIBLE;
+        boolean visible = !isReconnecting && parsec != null && settingsOverlay == null
+                && !imeVisible && !isInPictureInPictureMode();
+        if (!visible) pcGameControls.releaseAll();
+        pcGameControls.setVisibility(visible ? View.VISIBLE : View.GONE);
+    }
+
+    private void hideVirtualGamepad() {
+        if (virtualGamepad == null) return;
+        logVideoDiagnostics("Virtual gamepad hidden");
+        // Send a final unplug so the host doesn't hold stale state.
+        if (parsec != null) {
+            try { parsec.clientSendGamepadUnplug(VIRTUAL_GAMEPAD_ID); }
+            catch (Throwable ignored) {}
+        }
+        root.removeView(virtualGamepad);
+        virtualGamepad = null;
+    }
+
     private void toggleVirtualGamepad() {
         if (virtualGamepad != null) {
-            // Send a final unplug so the host doesn't hold stale state.
-            if (parsec != null) {
-                try { parsec.clientSendGamepadUnplug(VIRTUAL_GAMEPAD_ID); }
-                catch (Throwable ignored) {}
-            }
-            root.removeView(virtualGamepad);
-            virtualGamepad = null;
+            hideVirtualGamepad();
             rebuildSessionFab();
             return;
         }
+        hidePcGameControls();
         virtualGamepad = new VirtualGamepad(this, new VirtualGamepad.Listener() {
             @Override public void onButton(int parsecButton, boolean pressed) {
                 if (parsec == null) return;
@@ -916,6 +1195,7 @@ public class ParsecActivity extends Activity {
         });
         root.addView(virtualGamepad, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        logVideoDiagnostics("Virtual gamepad shown");
         rebuildSessionFab();
     }
 
@@ -972,12 +1252,53 @@ public class ParsecActivity extends Activity {
             Toast.makeText(this, "Clipboard is empty.", Toast.LENGTH_SHORT).show();
             return;
         }
-        try {
-            parsec.clientSendUserData(Parsec.CLIPBOARD_MSG_ID, text.toString());
+        if (sendHostClipboard(text.toString())) {
             Toast.makeText(this, "Sent clipboard to host.", Toast.LENGTH_SHORT).show();
-        } catch (Throwable t) {
-            Toast.makeText(this, "Couldn't send clipboard.", Toast.LENGTH_SHORT).show();
         }
+    }
+
+    private boolean sendHostClipboard(String text) {
+        if (parsec == null || text.isEmpty()) return false;
+        if (text.indexOf('\0') >= 0 || text.getBytes(StandardCharsets.UTF_8).length > 16 * 1024) {
+            Toast.makeText(this, "Send up to 16 KB of plain text.", Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        int result = parsec.clientSendUserData(Parsec.CLIPBOARD_MSG_ID, text);
+        if (result == SessionStatus.OK) return true;
+        Toast.makeText(this, "Couldn't send clipboard (code " + result + ").", Toast.LENGTH_SHORT).show();
+        return false;
+    }
+
+    private void showTextEntry() {
+        if (parsec == null) return;
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        input.setHint("Text to paste on the PC");
+        input.setMinLines(3);
+        FrameLayout field = new FrameLayout(this);
+        field.setPadding(dp(20), 0, dp(20), 0);
+        field.addView(input, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+                .setTitle("Type text on PC").setView(field).setNegativeButton("Cancel", null)
+                .setPositiveButton("Paste", null).create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(view -> {
+                    Parsec session = parsec;
+                    if (!sendHostClipboard(input.getText().toString())) return;
+                    dialog.dismiss();
+                    root.postDelayed(() -> {
+                        if (parsec != session || isFinishing() || isDestroyed()) return;
+                        int paste = KeyMap.fromAndroidKey(KeyEvent.KEYCODE_V);
+                        sendKey(PK_LCTRL, true);
+                        sendKey(paste, true);
+                        sendKey(paste, false);
+                        sendKey(PK_LCTRL, false);
+                    }, 300);
+                }));
+        input.requestFocus();
+        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        dialog.show();
     }
 
     /** Fire the Ctrl+Alt+Del chord as a single sequence. Note: by default
@@ -1041,7 +1362,7 @@ public class ParsecActivity extends Activity {
     private void updateKeyboardButton() {
         if (keyboardButton == null) return;
         keyboardButton.setVisibility(
-                settings.showKeyboardButton() && !settings.noOverlay()
+                pcGameControls == null && settings.showKeyboardButton() && !settings.noOverlay()
                         ? View.VISIBLE : View.GONE);
     }
 
@@ -1112,6 +1433,7 @@ public class ParsecActivity extends Activity {
             imeBar.setVisibility(imeVisible ? View.VISIBLE : View.GONE);
             imeAccessoryHeightPx = barH;
         }
+        updatePcGameControlsVisibility();
 
         // Dynamic viewport: when the keyboard is open, absorb its height into
         // the host's existing letterbox space FIRST before shrinking the
@@ -1302,8 +1624,11 @@ public class ParsecActivity extends Activity {
      *  (software-decode + requested host resolution/refresh) are applied
      *  consistently on the initial connect, retries, and reconnects. */
     private int connectWithConfig(Parsec p, String sessionId, String peerId) {
+        int software = settings.decoderSoftwareFlag();
+        if (software != 0) Parsec.loadSoftwareDecoderNames();
+        Log.d("ParsecConnect", "Requested decoder: " + (software != 0 ? "software" : "default"));
         return p.clientConnect(sessionId, peerId,
-                settings.decoderSoftwareFlag(),
+                software,
                 settings.configResolutionX(),
                 settings.configResolutionY(),
                 settings.configRefreshRate());
@@ -1338,6 +1663,9 @@ public class ParsecActivity extends Activity {
         if (surface == null) return;
         surface.setTrackpadMode(settings.isTouchpadMode());
         surface.setSensitivity(settings.mouseSensitivity());
+        if (pcGameControls != null) {
+            pcGameControls.setLookSensitivity(settings.lookSensitivity(), settings.lookVerticalRatio());
+        }
         surface.setLiftOffProtection(settings.liftOffProtection());
         surface.setScrollSensitivity(settings.scrollSensitivity());
         surface.setReverseScroll(settings.reverseScroll());
@@ -1347,7 +1675,7 @@ public class ParsecActivity extends Activity {
         surface.setHostDimensions(settings.hostWidth(), settings.hostHeight());
         resizeCursor();
         updateCursor(cursorScreenX, cursorScreenY, !surface.isRelativeMouseMode());
-        if (fab != null) fab.setVisible(!settings.noOverlay());
+        if (fab != null) fab.setVisible(!settings.noOverlay() && pcLayoutToolbar == null);
         updateMouseButtonRow();
         updateKeyboardButton();
         // Re-apply orientation in case user changed it from the in-session
@@ -1358,6 +1686,7 @@ public class ParsecActivity extends Activity {
     private void openSettings() {
         if (settingsOverlay != null) return;
         settingsOverlay = SettingsPanel.build(this, settings, this::closeSettings);
+        updatePcGameControlsVisibility();
         root.addView(settingsOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
@@ -1366,6 +1695,7 @@ public class ParsecActivity extends Activity {
         if (settingsOverlay != null) {
             root.removeView(settingsOverlay);
             settingsOverlay = null;
+            updatePcGameControlsVisibility();
             applySettingsToSurface();
             sendHostVideoConfig();
             syncStatsHud(); // user may have toggled Show Performance Stats
@@ -1424,6 +1754,7 @@ public class ParsecActivity extends Activity {
                 int pc = ev.getPointerCount();
                 if (pc > gestureMaxPointerCount) gestureMaxPointerCount = pc;
                 if (gestureMaxPointerCount >= 4
+                        && (pcGameControls == null || pcGameControls.getVisibility() != View.VISIBLE)
                         && System.currentTimeMillis() - gestureStartMs < FOUR_FINGER_TAP_WINDOW_MS) {
                     triggerOverlayReset();
                     // Reset only once per gesture
@@ -1466,6 +1797,7 @@ public class ParsecActivity extends Activity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        if (pcGameControls != null) pcGameControls.releaseAll();
         applyImmersive();
         // A fold/unfold can drop touch events mid-gesture and shrinks/expands
         // the viewport, which can leave overlays offscreen and host input
@@ -1543,6 +1875,7 @@ public class ParsecActivity extends Activity {
 
     @Override
     protected void onPause() {
+        if (pcGameControls != null) pcGameControls.releaseAll();
         if (surface != null) surface.onPause();
         if (parsec != null) parsec.clientSetMuted(true);
         // Release any held physical-gamepad inputs so the host doesn't see a
@@ -1569,14 +1902,35 @@ public class ParsecActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (pcGameControls != null) pcGameControls.releaseAll();
         stopHealthWatchdog();
         stopIoPump();
         if (surface != null) surface.shutdown();
-        if (parsec != null) {
-            parsec.clientDestroy();
-            parsec.destroy();
-            parsec = null;
-        }
+        Parsec closing = parsec;
+        parsec = null;
+        if (closing != null) destroySessionAsync(closing);
         super.onDestroy();
+    }
+
+    private static void destroySessionAsync(Parsec session) {
+        new Thread(() -> destroySession(session), "ParsecDisconnect").start();
+    }
+
+    private static void destroySession(Parsec session) {
+        // The native destroy already disconnects. Its SDK thread join can block.
+        try { session.destroy(); }
+        catch (RuntimeException error) { Log.w("ParsecConnect", "Session cleanup failed", error); }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus && pcGameControls != null) pcGameControls.releaseAll();
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean inPictureInPictureMode, Configuration newConfig) {
+        super.onPictureInPictureModeChanged(inPictureInPictureMode, newConfig);
+        updatePcGameControlsVisibility();
     }
 }

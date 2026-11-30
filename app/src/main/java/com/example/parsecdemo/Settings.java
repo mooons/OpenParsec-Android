@@ -3,6 +3,12 @@ package com.example.parsecdemo;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
 public final class Settings {
     private static final String PREFS = "openparsec_settings";
 
@@ -37,11 +43,56 @@ public final class Settings {
     public String cursorMode() { return sp.getString("cursorMode", CURSOR_TOUCHPAD); }
     public void cursorMode(String v) { sp.edit().putString("cursorMode", v).apply(); }
 
+    boolean pcHybridMouse() { return sp.getBoolean("pcHybridMouse", true); }
+    void pcHybridMouse(boolean enabled) { sp.edit().putBoolean("pcHybridMouse", enabled).apply(); }
+    private static final String PC_PRESET_NAMES = "pcLayoutPresetNames";
+    private static final String ACTIVE_PC_PRESET = "activePcLayoutPreset";
+
+    String activePcLayoutPreset() { return sp.getString(ACTIVE_PC_PRESET, ""); }
+
+    String pcControlLayout(String preset) { return sp.getString(pcLayoutKey(preset), ""); }
+
+    List<String> pcLayoutPresets() {
+        List<String> names = new ArrayList<>(sp.getStringSet(PC_PRESET_NAMES, Collections.emptySet()));
+        Collections.sort(names, String.CASE_INSENSITIVE_ORDER);
+        return names;
+    }
+
+    void savePcControlLayout(String preset, String layout) {
+        SharedPreferences.Editor editor = sp.edit().putString(pcLayoutKey(preset), layout)
+                .putString(ACTIVE_PC_PRESET, preset);
+        if (!preset.isEmpty()) {
+            Set<String> names = new HashSet<>(sp.getStringSet(PC_PRESET_NAMES, Collections.emptySet()));
+            names.add(preset);
+            editor.putStringSet(PC_PRESET_NAMES, names);
+        }
+        editor.apply();
+    }
+
+    void selectPcLayoutPreset(String preset) { sp.edit().putString(ACTIVE_PC_PRESET, preset).apply(); }
+
+    private static String pcLayoutKey(String preset) {
+        return preset.isEmpty() ? "pcControlLayout" : "pcControlLayout/preset/" + preset;
+    }
+    boolean russianHostKeyboard() { return sp.getBoolean("russianHostKeyboard", false); }
+    void russianHostKeyboard(boolean enabled) { sp.edit().putBoolean("russianHostKeyboard", enabled).apply(); }
+
     public float cursorScale() { return sp.getFloat("cursorScale", 1.0f); }
     public void cursorScale(float v) { sp.edit().putFloat("cursorScale", v).apply(); }
 
     public float mouseSensitivity() { return sp.getFloat("mouseSensitivity", 1.6f); }
     public void mouseSensitivity(float v) { sp.edit().putFloat("mouseSensitivity", v).apply(); }
+
+    /** Speed of the PC controls' look stick, horizontally. A multiplier, so a
+     *  game keeps its own mouse settings and the stick is tuned here instead. */
+    public float lookSensitivity() { return sp.getFloat("lookSensitivity", 1.0f); }
+    public void lookSensitivity(float v) { sp.edit().putFloat("lookSensitivity", v).apply(); }
+
+    /** Vertical look speed as a share of the horizontal. A screen is shorter
+     *  than it is wide, so the same stick travel turns the view further
+     *  vertically; capped at 1 so vertical never outruns horizontal. */
+    public float lookVerticalRatio() { return Math.min(1f, sp.getFloat("lookVerticalRatio", 0.6f)); }
+    public void lookVerticalRatio(float v) { sp.edit().putFloat("lookVerticalRatio", Math.min(1f, v)).apply(); }
 
     public boolean liftOffProtection() { return sp.getBoolean("liftOffProtection", true); }
     public void liftOffProtection(boolean v) { sp.edit().putBoolean("liftOffProtection", v).apply(); }

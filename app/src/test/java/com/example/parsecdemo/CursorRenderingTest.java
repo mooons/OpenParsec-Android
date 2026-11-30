@@ -232,6 +232,8 @@ public class CursorRenderingTest {
         int mouseX, mouseY;
         int motionX, motionY;
         java.util.List<Integer> buttons = new java.util.ArrayList<>();
+        java.util.List<Integer> keys = new java.util.ArrayList<>();
+        int mouseMoves;
 
         @Implementation protected static void __staticInitializer__() {}
         @Implementation protected int[] clientPollCursor() {
@@ -242,6 +244,7 @@ public class CursorRenderingTest {
         @Implementation protected byte[] clientGetCursorPng() { return png; }
         @Implementation protected boolean clientGetCursorRelative() { return relative; }
         @Implementation protected int clientSendMouseMotion(boolean relative, int x, int y) {
+            mouseMoves++;
             motionRelative = relative;
             motionX = x;
             motionY = y;
@@ -250,6 +253,10 @@ public class CursorRenderingTest {
         }
         @Implementation protected int clientSendMouseButton(int button, boolean pressed) {
             buttons.add(pressed ? button : -button);
+            return 0;
+        }
+        @Implementation protected int clientSendKeyboard(int key, int mods, boolean pressed) {
+            keys.add(pressed ? key : -key);
             return 0;
         }
         @Implementation protected int clientPollRumble() { return -1; }

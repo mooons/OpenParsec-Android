@@ -1,7 +1,9 @@
 package com.example.parsecdemo;
 
 import android.content.Context;
+import android.graphics.Matrix;
 import android.opengl.GLSurfaceView;
+import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.Choreographer;
 import android.view.MotionEvent;
@@ -29,7 +31,11 @@ public class ClientGLSurface extends GLSurfaceView {
 
     private Parsec parsec;
     private final Object parsecLock = new Object();
+    private final Matrix overlayTouchTransform = new Matrix();
     private volatile boolean parsecAlive = false;
+    private long newVideoFrames;
+    private long lastNewVideoFrameMs;
+    private int lastVideoRenderStatus = SessionStatus.NOT_RUNNING;
 
     private volatile int surfaceWidth = 0;
     private volatile int surfaceHeight = 0;
@@ -257,6 +263,22 @@ public class ClientGLSurface extends GLSurfaceView {
         synchronized (parsecLock) {
             this.parsec = parsec;
             this.parsecAlive = parsec != null;
+            newVideoFrames = 0;
+            lastNewVideoFrameMs = 0;
+            lastVideoRenderStatus = SessionStatus.NOT_RUNNING;
+        }
+    }
+
+    long videoFrameAgeMs() {
+        synchronized (parsecLock) {
+            return newVideoFrames == 0 ? -1 : SystemClock.elapsedRealtime() - lastNewVideoFrameMs;
+        }
+    }
+
+    String videoDiagnostics() {
+        synchronized (parsecLock) {
+            return "newFrames=" + newVideoFrames + " frameAgeMs=" + videoFrameAgeMs()
+                    + " renderStatus=" + lastVideoRenderStatus;
         }
     }
 
@@ -423,6 +445,17 @@ public class ClientGLSurface extends GLSurfaceView {
      *  mode, or a frozen finger position. Releases all mouse buttons on the
      *  host side, clears scroll accumulation, and re-centers the cursor. */
     public void resetTouchState() {
+        cancelTouchGestures();
+        if (surfaceWidth > 0 && surfaceHeight > 0) {
+            cursorX = surfaceWidth / 2f;
+            cursorY = surfaceHeight / 2f;
+            if (trackpadMode) {
+                sendAbsoluteMotionMapped(cursorX, cursorY);
+            }
+        }
+    }
+
+    void cancelTouchGestures() {
         touchActive = false;
         cancelLiftMotion();
         cancelTrackpadLongPress();
@@ -450,13 +483,6 @@ public class ClientGLSurface extends GLSurfaceView {
                 parsec.clientSendMouseButton(1 /* MOUSE_L */, false);
                 parsec.clientSendMouseButton(2 /* MOUSE_MIDDLE */, false);
                 parsec.clientSendMouseButton(3 /* MOUSE_R */, false);
-            }
-        }
-        if (surfaceWidth > 0 && surfaceHeight > 0) {
-            cursorX = surfaceWidth / 2f;
-            cursorY = surfaceHeight / 2f;
-            if (trackpadMode) {
-                sendAbsoluteMotionMapped(cursorX, cursorY);
             }
         }
     }
@@ -487,7 +513,12 @@ public class ClientGLSurface extends GLSurfaceView {
                     // Drain client events (cursor mode, rumble, host clipboard)
                     // once per frame; the UI-thread IO pump reads the results.
                     parsec.clientPollEvents();
-                    parsec.clientGLRenderFrame();
+                    lastVideoRenderStatus = parsec.clientGLRenderFrame();
+                    // The SDK reports OK for a new frame and a warning when it redraws the old one.
+                    if (lastVideoRenderStatus == SessionStatus.OK) {
+                        newVideoFrames++;
+                        lastNewVideoFrameMs = SystemClock.elapsedRealtime();
+                    }
                 }
                 framesRendered++; // for the stats-overlay FPS estimate
             }
@@ -519,8 +550,7 @@ public class ClientGLSurface extends GLSurfaceView {
         if (isMouseSource(ev)) return handleMouseTouchEvent(ev);
 
         int action = ev.getActionMasked();
-        if (action == MotionEvent.ACTION_DOWN) touchActive = true;
-        else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) touchActive = false;
+        updateTouchActive(action);
         if (action == MotionEvent.ACTION_DOWN) {
             zoomGesture = 0;
         }
@@ -547,7 +577,24 @@ public class ClientGLSurface extends GLSurfaceView {
                 return true;
             }
         }
-        return relativeMouseMode || trackpadMode ? onTrackpadEvent(ev) : onDirectTouchEvent(ev);
+        return relativeMouseMode || trackpadMode ? onTrackpadEvent(ev, trackpadMode) : onDirectTouchEvent(ev);
+    }
+
+    private void updateTouchActive(int action) {
+        if (action == MotionEvent.ACTION_DOWN) touchActive = true;
+        else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) touchActive = false;
+    }
+
+    void onOverlayTrackpadTouch(MotionEvent event) {
+        if (!parsecAlive) return;
+        // The overlay is a sibling of the video view. Convert its coordinates
+        // as Android does for gestures dispatched directly to the scaled view.
+        event.offsetLocation(-getLeft(), -getTop());
+        if (getMatrix().invert(overlayTouchTransform) && !overlayTouchTransform.isIdentity()) {
+            event.transform(overlayTouchTransform);
+        }
+        updateTouchActive(event.getActionMasked());
+        onTrackpadEvent(event, true);
     }
 
     private float distance(MotionEvent event) {
@@ -585,6 +632,15 @@ public class ClientGLSurface extends GLSurfaceView {
         } else {
             followCursor();
             sendAbsoluteMotionMapped(cursorX, cursorY);
+        }
+    }
+
+    void moveCursorFromOverlay(float dx, float dy) {
+        if (relativeMouseMode) {
+            sendRelativeMotion(dx, dy);
+        } else if (surfaceWidth > 0 && surfaceHeight > 0) {
+            // The overlay is outside the video view's zoom transform.
+            moveTrackpadCursor(dx / zoom, dy / zoom);
         }
     }
 
@@ -801,7 +857,7 @@ public class ClientGLSurface extends GLSurfaceView {
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL: {
                 if (twoFingerScroll) {
-                    if (action == MotionEvent.ACTION_UP) maybeFireTwoFingerTap(ev);
+                    if (action == MotionEvent.ACTION_UP) maybeFireTwoFingerTap(ev, true);
                     twoFingerScroll = false;
                 } else if (directLeftHeld) {
                     sendButton(false);
@@ -838,7 +894,7 @@ public class ClientGLSurface extends GLSurfaceView {
         }
     }
 
-    private boolean onTrackpadEvent(MotionEvent ev) {
+    private boolean onTrackpadEvent(MotionEvent ev, boolean longPressForRightClick) {
         int action = ev.getActionMasked();
         int pointers = ev.getPointerCount();
         switch (action) {
@@ -874,7 +930,7 @@ public class ClientGLSurface extends GLSurfaceView {
                 // Consume the trigger either way so a slow third tap doesn't
                 // re-engage drag.
                 lastTapUpMs = 0L;
-                if (trackpadMode && !tapTapHoldDragActive && !externalButtonHeld && !scrollMode) {
+                if (longPressForRightClick && !tapTapHoldDragActive && !externalButtonHeld && !scrollMode) {
                     trackpadPendingLongPress = () -> {
                         trackpadPendingLongPress = null;
                         if (!touchActive || tapMoved || twoFingerScroll || tapTapHoldDragActive
@@ -973,7 +1029,7 @@ public class ClientGLSurface extends GLSurfaceView {
                 cancelLiftMotion();
                 cancelTrackpadLongPress();
                 if (twoFingerScroll) {
-                    if (!trackpadLongPressFired) maybeFireTwoFingerTap(ev);
+                    if (!trackpadLongPressFired) maybeFireTwoFingerTap(ev, false);
                     twoFingerScroll = false;
                     return true;
                 }
@@ -1053,14 +1109,14 @@ public class ClientGLSurface extends GLSurfaceView {
     /** Emit a right-click if the just-ended two-finger gesture qualifies as a
      *  tap (short duration, minimal centroid drift, no wheel ticks fired).
      *  Matches Windows precision touchpad / macOS secondary-click. */
-    private void maybeFireTwoFingerTap(MotionEvent ev) {
+    private void maybeFireTwoFingerTap(MotionEvent ev, boolean absoluteClick) {
         if (twoFingerScrollFired) return;
         long dt = ev.getEventTime() - twoFingerDownTime;
         if (dt > TWO_FINGER_TAP_MAX_MS) return;
         float totalDx = Math.abs(twoFingerLastCentroidX - twoFingerDownCentroidX);
         float totalDy = Math.abs(twoFingerLastCentroidY - twoFingerDownCentroidY);
         if (totalDx + totalDy > TWO_FINGER_TAP_SLOP_PX) return;
-        if (!trackpadMode && !relativeMouseMode) {
+        if (absoluteClick) {
             float x = Settings.RIGHTCLICK_SECOND.equals(rightClickPosition) ? secondFingerX
                     : Settings.RIGHTCLICK_MIDDLE.equals(rightClickPosition) ? (firstFingerX + secondFingerX) / 2 : firstFingerX;
             float y = Settings.RIGHTCLICK_SECOND.equals(rightClickPosition) ? secondFingerY

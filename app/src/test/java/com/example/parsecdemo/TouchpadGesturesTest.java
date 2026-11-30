@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.os.Looper;
 import android.view.InputDevice;
 import android.view.MotionEvent;
+import android.view.View;
 import android.view.ViewConfiguration;
 
 import java.time.Duration;
@@ -253,7 +254,90 @@ public class TouchpadGesturesTest {
         assertEquals(List.of(1, -1, 1, -1), sdk.buttons);
     }
 
+    @Test public void pcTrackpadKeepsWasdOutOfDragAndRightClickGestures() {
+        surface.setTrackpadMode(false);
+        new Settings(controller.get()).pcHybridMouse(true);
+        callInstanceMethod(controller.get(), "togglePcGameControls");
+        PcGameControls controls = getField(controller.get(), "pcGameControls");
+        controls.measure(View.MeasureSpec.makeMeasureSpec(1600, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY));
+        controls.layout(0, 0, 1600, 1000);
+        View w = controls.getChildAt(0);
+        float wx = w.getLeft() + w.getWidth() / 2f;
+        float wy = w.getTop() + w.getHeight() / 2f;
+        int second = 1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT;
+        int third = 2 << MotionEvent.ACTION_POINTER_INDEX_SHIFT;
+        sdk.buttons.clear();
+
+        touch(controls, 1000, MotionEvent.ACTION_DOWN, wx, wy);
+        touch(controls, 1020, MotionEvent.ACTION_POINTER_DOWN | second, wx, wy, 1200, 350);
+        touch(controls, 1060, MotionEvent.ACTION_POINTER_UP | second, wx, wy, 1200, 350);
+        touch(controls, 1140, MotionEvent.ACTION_POINTER_DOWN | second, wx, wy, 1200, 350);
+        touch(controls, 1180, MotionEvent.ACTION_MOVE, wx, wy, 1270, 350);
+        assertEquals(List.of(1, -1, 1), sdk.buttons);
+        touch(controls, 1220, MotionEvent.ACTION_POINTER_UP | second, wx, wy, 1270, 350);
+
+        touch(controls, 1900, MotionEvent.ACTION_POINTER_DOWN | second, wx, wy, 1200, 350);
+        touch(controls, 1920, MotionEvent.ACTION_POINTER_DOWN | third, wx, wy, 1200, 350, 1270, 350);
+        touch(controls, 1970, MotionEvent.ACTION_POINTER_UP | third, wx, wy, 1200, 350, 1270, 350);
+        touch(controls, 2000, MotionEvent.ACTION_POINTER_UP | second, wx, wy, 1200, 350);
+        touch(controls, 2010, MotionEvent.ACTION_UP, wx, wy);
+        assertEquals(List.of(1, -1, 1, -1, 3, -3), sdk.buttons);
+    }
+
+    @Test public void pcJoysticksWorkTogetherAndStopWhenLayoutChanges() {
+        Settings settings = new Settings(controller.get());
+        String legacy = PcControlLayout.write(PcControlLayout.defaults());
+        settings.savePcControlLayout("", legacy);
+        var joysticks = List.of(new PcControlLayout.Control(PcControlLayout.MOVE_STICK, null, .25f, .5f),
+                new PcControlLayout.Control(PcControlLayout.LOOK_STICK, null, .75f, .5f));
+        settings.savePcControlLayout("Shooter", PcControlLayout.write(joysticks));
+        settings.savePcControlLayout("Desktop", "[]");
+        settings.selectPcLayoutPreset("Shooter");
+        assertEquals(List.of("Desktop", "Shooter"), settings.pcLayoutPresets());
+        assertEquals(legacy, settings.pcControlLayout(""));
+        assertTrue(PcControlLayout.read(settings.pcControlLayout("Desktop")).isEmpty());
+
+        callInstanceMethod(controller.get(), "togglePcGameControls");
+        PcGameControls controls = getField(controller.get(), "pcGameControls");
+        assertEquals(joysticks, controls.controls());
+        sdk.relative = true;
+        surface.setRelativeMouseMode(true);
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(80));
+        View move = controls.getChildAt(0), look = controls.getChildAt(1);
+        assertTrue(move.getWidth() > 0);
+        float mx = move.getLeft() + move.getWidth() / 2f, my = move.getTop() + move.getHeight() / 2f;
+        float lx = look.getLeft() + look.getWidth() / 2f, ly = look.getTop() + look.getHeight() / 2f;
+        float offset = move.getWidth() / 3f;
+        int a = PcControlLayout.A.code(), w = PcControlLayout.W.code();
+
+        touch(controls, 1000, MotionEvent.ACTION_DOWN, mx, my);
+        touch(controls, 1010, MotionEvent.ACTION_MOVE, mx - offset, my - offset);
+        assertEquals(2, sdk.keys.size());
+        assertTrue(sdk.keys.containsAll(List.of(a, w)));
+        int second = 1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT;
+        touch(controls, 1020, MotionEvent.ACTION_POINTER_DOWN | second, mx - offset, my - offset, lx, ly);
+        touch(controls, 1030, MotionEvent.ACTION_MOVE, mx - offset, my - offset, lx + offset, ly);
+        int initialMoves = sdk.mouseMoves;
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(80));
+        assertTrue(sdk.mouseMoves > initialMoves + 1);
+        assertTrue(sdk.motionRelative);
+        assertTrue(sdk.motionX > 0);
+        assertTrue(Math.abs(sdk.motionY) <= 1);
+
+        controls.replaceLayout(PcControlLayout.read(settings.pcControlLayout("Desktop")));
+        assertEquals(4, sdk.keys.size());
+        assertTrue(sdk.keys.containsAll(List.of(-a, -w)));
+        int finalMoves = sdk.mouseMoves;
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(80));
+        assertEquals(finalMoves, sdk.mouseMoves);
+    }
+
     private void touch(long time, int action, float... xy) {
+        touch(surface, time, action, xy);
+    }
+
+    private void touch(View receiver, long time, int action, float... xy) {
         if (action == MotionEvent.ACTION_DOWN) downTime = time;
         int count = xy.length / 2;
         MotionEvent.PointerProperties[] properties = new MotionEvent.PointerProperties[count];
@@ -268,7 +352,7 @@ public class TouchpadGesturesTest {
         }
         MotionEvent event = MotionEvent.obtain(downTime, time, action, count, properties, coords,
                 0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
-        assertTrue(surface.onTouchEvent(event));
+        assertTrue(receiver.onTouchEvent(event));
         event.recycle();
     }
 }
